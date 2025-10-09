@@ -1,84 +1,84 @@
 # AbsQueue - AudioBookShelf Podcast Queue Manager
 
-Ein Python-Script zur automatischen Synchronisation von unabgeschlossenen Podcast-Episoden mit einer Playlist in AudioBookShelf.
+A Python script for automatically syncing unfinished podcast episodes to a playlist in AudioBookShelf.
 
 ## Features
 
-- **Automatisches Hinzufügen**: Fügt neue, unabgeschlossene Podcast-Episoden zur Playlist hinzu
-- **Intelligente Sortierung**: Episoden werden nach Veröffentlichungsdatum sortiert
-- **Playlist-Management**: Erstellt automatisch eine Playlist, falls sie nicht existiert
-- **Fortschritts-Tracking**: Prüft den Hörstatus über die AudioBookShelf API
-- **Abgeschlossene Episoden entfernen**: Neue Option zum Entfernen bereits gehörter Episoden
-- **Detailliertes Logging**: Ausführliche Protokollierung aller Aktionen
+- **Automatic Adding**: Adds new, unfinished podcast episodes to the playlist
+- **Smart Sorting**: Episodes are sorted by publication date
+- **Playlist Management**: Automatically creates a playlist if it doesn't exist
+- **Progress Tracking**: Checks listening status via AudioBookShelf API
+- **Remove Finished Episodes**: New option to remove already listened episodes
+- **Detailed Logging**: Comprehensive logging of all actions
 
 ## Installation
 
-1. Repository klonen oder herunterladen
-2. Abhängigkeiten installieren:
+1. Clone or download the repository
+2. Install dependencies:
    ```bash
    pip install requests
    ```
 
-## Konfiguration
+## Configuration
 
-1. Kopiere `config.json.example` zu `config.json`
-2. Bearbeite die Konfigurationsdatei:
+1. Copy `config.json.example` to `config.json`
+2. Edit the configuration file:
 
 ```json
 {
-  "base_url": "http://deine-audiobookshelf-url:port",
-  "token": "dein-api-token",
+  "base_url": "http://your-audiobookshelf-url:port",
+  "token": "your-api-token",
   "library_name": "Podcasts",
   "playlist_name": "Podcast Queue",
   "auto_add": true
 }
 ```
 
-### Konfigurationsoptionen
+### Configuration Options
 
-- `base_url`: URL zu deiner AudioBookShelf-Instanz
-- `token`: API-Token aus den AudioBookShelf-Einstellungen
-- `library_name`: Name der Podcast-Bibliothek (Standard: "Podcasts")
-- `playlist_name`: Name der zu verwaltenden Playlist (Standard: "Podcast")
-- `auto_add`: Automatisches Hinzufügen neuer Episoden (true/false)
+- `base_url`: URL to your AudioBookShelf instance
+- `token`: API token from AudioBookShelf settings
+- `library_name`: Name of the podcast library (default: "Podcasts")
+- `playlist_name`: Name of the playlist to manage (default: "Podcast")
+- `auto_add`: Automatic adding of new episodes (true/false)
 
-## Verwendung
+## Usage
 
-### Grundlegende Synchronisation
+### Basic Synchronization
 ```bash
 python absqueue.py --config config.json
 ```
 
-### Mit Entfernung abgeschlossener Episoden
+### With Removal of Finished Episodes
 ```bash
 python absqueue.py --config config.json --remove-finished
 ```
 
-### Verfügbare Optionen
+### Available Options
 
-- `--config`: Pfad zur JSON-Konfigurationsdatei (erforderlich)
-- `--remove-finished`: Entfernt abgeschlossene Episoden aus der Playlist
+- `--config`: Path to JSON configuration file (required)
+- `--remove-finished`: Removes finished episodes from the playlist
 
-## Funktionsweise
+## How It Works
 
-1. **Bibliothek laden**: Lädt alle Podcasts aus der angegebenen Bibliothek
-2. **Playlist finden/erstellen**: Sucht nach der Playlist oder erstellt sie bei Bedarf
-3. **Episoden analysieren**: Prüft den Fortschritt aller Podcast-Episoden
-4. **Neue Episoden hinzufügen**: Fügt unabgeschlossene Episoden zur Playlist hinzu (wenn `auto_add: true`)
-5. **Abgeschlossene entfernen**: Entfernt gehörte Episoden (wenn `--remove-finished` verwendet wird)
+1. **Load Library**: Loads all podcasts from the specified library
+2. **Find/Create Playlist**: Searches for the playlist or creates it if needed
+3. **Analyze Episodes**: Checks progress of all podcast episodes
+4. **Add New Episodes**: Adds unfinished episodes to the playlist (when `auto_add: true`)
+5. **Remove Finished**: Removes listened episodes (when `--remove-finished` is used)
 
 ## Logging
 
-Das Script erstellt eine Logdatei (`podcast_sync.log`) im gleichen Verzeichnis wie die Konfigurationsdatei. Alle Aktionen werden sowohl in die Datei als auch auf die Konsole ausgegeben.
+The script creates a log file (`podcast_sync.log`) in the same directory as the configuration file. All actions are logged both to the file and to the console.
 
-## API-Kompatibilität
+## API Compatibility
 
-Entwickelt für AudioBookShelf API v2. Das Script nutzt folgende Endpunkte:
-- `/api/libraries` - Bibliotheken auflisten
-- `/api/libraries/{id}/items` - Podcast-Items laden
-- `/api/playlists` - Playlist-Management
-- `/api/me/progress/{itemId}/{episodeId}` - Fortschritts-Tracking
+Developed for AudioBookShelf API v2. The script uses the following endpoints:
+- `/api/libraries` - List libraries
+- `/api/libraries/{id}/items` - Load podcast items
+- `/api/playlists` - Playlist management
+- `/api/me/progress/{itemId}/{episodeId}` - Progress tracking
 
-## Lizenz
+## License
 
-Dieses Projekt steht unter der MIT-Lizenz.
+This project is licensed under the MIT License.
