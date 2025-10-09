@@ -79,6 +79,20 @@ Developed for AudioBookShelf API v2. The script uses the following endpoints:
 - `/api/playlists` - Playlist management
 - `/api/me/progress/{itemId}/{episodeId}` - Progress tracking
 
+## Development
+
+This project was developed with assistance from AI tools, specifically GitHub Copilot, for code generation, documentation, and optimization. The core functionality, architecture decisions, and requirements were human-driven, while AI assistance was used for:
+
+- Code implementation and structure
+- Documentation and comments
+- Error handling patterns
+- API integration best practices
+- Code optimization and refactoring
+
+## Contributing
+
+Contributions are welcome! Please feel free to submit issues, feature requests, or pull requests.
+
 ## License
 
 This project is licensed under the MIT License.
