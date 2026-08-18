@@ -1,258 +1,397 @@
 #!/usr/bin/env python3
-"""
-AbsQueue - AudioBookShelf Podcast Queue Manager
+"""Synchronise unfinished AudioBookShelf podcast episodes with a playlist."""
 
-A Python script for automatically syncing unfinished podcast episodes 
-to a playlist in AudioBookShelf. Features automatic episode adding, 
-progress tracking, and cleanup of finished episodes.
-
-Author: Generated with assistance from GitHub Copilot
-License: MIT
-"""
+from __future__ import annotations
 
 import argparse
 import json
 import logging
-import requests
+import time
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from datetime import datetime
+from typing import Any
 
-# === Argument parsing ===
-parser = argparse.ArgumentParser(description="Sync unfinished podcast episodes to a playlist in Audiobookshelf")
-parser.add_argument("--config", required=True, help="Path to JSON config file")
-parser.add_argument("--remove-finished", action="store_true", help="Remove finished episodes from the playlist")
-args = parser.parse_args()
+import requests
+from requests import Response, Session
+from requests.adapters import HTTPAdapter
+from requests.exceptions import RequestException
+from urllib3.util.retry import Retry
 
-# === Load config from JSON file ===
-config_path = Path(args.config)
-if not config_path.exists():
-    raise FileNotFoundError(f"❌ Config file not found: {config_path}")
+DEFAULT_TIMEOUT = 30
+DEFAULT_PAGE_SIZE = 100
+DEFAULT_RETRIES = 3
+DEFAULT_BACKOFF_FACTOR = 0.5
+DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
+DEFAULT_LOG_BACKUP_COUNT = 3
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
+log = logging.getLogger("absqueue")
 
-with open(config_path, "r", encoding="utf-8") as f:
-    config = json.load(f)
 
-# Extract configuration values
-BASE_URL = config.get("base_url", "").rstrip("/")
-AUTH_TOKEN = config.get("token")
-TARGET_LIBRARY_NAME = config.get("library_name", "Podcasts")
-PLAYLIST_NAME = config.get("playlist_name", "Podcast")
-auto_add = config.get("auto_add", False)
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Sync unfinished podcast episodes to an AudioBookShelf playlist")
+    parser.add_argument("--config", required=True, help="Path to JSON config file")
+    parser.add_argument("--remove-finished", action="store_true", help="Remove finished episodes from the playlist")
+    parser.add_argument("--dry-run", action="store_true", help="Show changes without modifying the playlist")
+    return parser.parse_args()
 
-# === Logging setup: Save log file next to config file ===
-# Setup logging directory and file
-log_dir = config_path.parent
-log_file = log_dir / "podcast_sync.log"  # Optional: log_file = log_dir / f"{config_path.stem}.log"
 
-# Configure logging to both file and console
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler(log_file, encoding="utf-8"),
-        logging.StreamHandler()
-    ]
-)
-
-log = logging.getLogger(__name__)
-
-# Validate required configuration
-if not BASE_URL or not AUTH_TOKEN:
-    log.error("Missing required config: 'base_url' and 'token'")
-    raise ValueError("❌ 'base_url' and 'token' must be provided in the config file.")
-
-# Setup API headers for AudioBookShelf
-HEADERS = {
-    "Authorization": f"Bearer {AUTH_TOKEN}",
-    "Content-Type": "application/json"
-}
-
-# === Step 0: Get library ID by name ===
-log.info(f"Fetching libraries from AudioBookShelf...")
-res = requests.get(f"{BASE_URL}/api/libraries", headers=HEADERS)
-res.raise_for_status()
-libraries = res.json()["libraries"]
-
-# Find the target library by name (case-insensitive)
-library = next((lib for lib in libraries if lib["name"].lower() == TARGET_LIBRARY_NAME.lower()), None)
-
-if not library:
-    log.error(f"Library '{TARGET_LIBRARY_NAME}' not found.")
-    raise Exception(f"❌ Library '{TARGET_LIBRARY_NAME}' not found!")
-
-LIBRARY_ID = library["id"]
-log.info(f"Using library '{TARGET_LIBRARY_NAME}' with ID: {LIBRARY_ID}")
-
-# === Step 1: Fetch podcast items ===
-log.info(f"Fetching podcast items from library...")
-res = requests.get(f"{BASE_URL}/api/libraries/{LIBRARY_ID}/items", headers=HEADERS)
-res.raise_for_status()
-podcasts = res.json()["results"]
-
-# === Step 2: Find or create playlist ===
-log.info(f"Looking for playlist '{PLAYLIST_NAME}'...")
-res = requests.get(f"{BASE_URL}/api/playlists", headers=HEADERS)
-res.raise_for_status()
-playlists = res.json()["playlists"]
-
-# Find playlist by name (case-insensitive)
-playlist = next((p for p in playlists if p["name"].lower() == PLAYLIST_NAME.lower()), None)
-
-if not playlist:
-    log.info(f"Playlist '{PLAYLIST_NAME}' not found – creating it...")
-    create_payload = {
-        "libraryId": LIBRARY_ID,
-        "name": PLAYLIST_NAME
-    }
-    res = requests.post(f"{BASE_URL}/api/playlists", headers=HEADERS, json=create_payload)
-    res.raise_for_status()
-    playlist = res.json()
-    log.info(f"Playlist created with ID: {playlist['id']}")
-
-playlist_id = playlist["id"]
-# Get existing episode IDs to avoid duplicates
-existing_episode_ids = set(item["episodeId"] for item in playlist.get("items", []))
-
-# === Step 3: Collect new, unfinished episodes ===
-log.info(f"Analyzing {len(podcasts)} podcasts for unfinished episodes...")
-new_episodes = []
-
-for podcast in podcasts:
-    item_id = podcast["id"]
-    podcast_title = podcast["media"]["metadata"]["title"]
-
+def load_config(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise ValueError(f"Config file not found: {path}")
     try:
-        # Get detailed podcast information including episodes
-        url = f"{BASE_URL}/api/items/{item_id}?expanded=1&include=progress"
-        response = requests.get(url, headers=HEADERS)
-        response.raise_for_status()
-        episodes = response.json().get("media", {}).get("episodes", [])
+        with path.open("r", encoding="utf-8") as config_file:
+            config = json.load(config_file)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Could not read config file {path}: {exc}") from exc
+    if not isinstance(config, dict):
+        raise ValueError("Config root must be a JSON object")
+    base_url, token = config.get("base_url"), config.get("token")
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("'base_url' must be a non-empty string")
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("'token' must be a non-empty string")
+    numeric_options = {
+        "timeout": (DEFAULT_TIMEOUT, 0, False),
+        "page_size": (DEFAULT_PAGE_SIZE, 0, True),
+        "retries": (DEFAULT_RETRIES, -1, True),
+        "backoff_factor": (DEFAULT_BACKOFF_FACTOR, -1, False),
+        "requests_per_second": (0, -1, False),
+        "log_max_bytes": (DEFAULT_LOG_MAX_BYTES, 0, True),
+        "log_backup_count": (DEFAULT_LOG_BACKUP_COUNT, -1, True),
+    }
+    for name, (default, lower_bound, integer_only) in numeric_options.items():
+        value = config.get(name, default)
+        expected = int if integer_only else (int, float)
+        if isinstance(value, bool) or not isinstance(value, expected) or value <= lower_bound:
+            qualifier = "positive" if lower_bound == 0 else "non-negative"
+            kind = "integer" if integer_only else "number"
+            raise ValueError(f"'{name}' must be a {qualifier} {kind}")
+        config[name] = int(value) if integer_only else float(value)
+    log_file = config.get("log_file", "podcast_sync.log")
+    if not isinstance(log_file, str) or not log_file.strip():
+        raise ValueError("'log_file' must be a non-empty string")
+    config["log_file"] = log_file
+    config["base_url"] = base_url.rstrip("/")
+    return config
 
-        for ep in episodes:
-            ep_id = ep.get("id")
-            ep_title = ep.get("title", "Untitled")
-            pubdate_str = ep.get("pubDate")
 
-            # Parse publication date
-            try:
-                pubdate = parsedate_to_datetime(pubdate_str) if pubdate_str else None
-            except:
-                pubdate = None
+def setup_logging(config_path: Path, config: dict[str, Any]) -> None:
+    log_path = Path(config["log_file"])
+    if not log_path.is_absolute():
+        log_path = config_path.parent / log_path
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        handlers: list[logging.Handler] = [
+            RotatingFileHandler(
+                log_path,
+                maxBytes=config["log_max_bytes"],
+                backupCount=config["log_backup_count"],
+                encoding="utf-8",
+            ),
+            logging.StreamHandler(),
+        ]
+    except OSError as exc:
+        handlers = [logging.StreamHandler()]
+        logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, handlers=handlers)
+        log.warning("Could not open log file %s: %s", log_path, exc)
+        return
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, handlers=handlers)
 
-            # Check episode progress
-            progress_url = f"{BASE_URL}/api/me/progress/{item_id}/{ep_id}"
-            progress_res = requests.get(progress_url, headers=HEADERS)
 
-            # Episode is unfinished if no progress exists or isFinished is false
-            is_unfinished = (
-                progress_res.status_code == 404 or
-                (progress_res.status_code == 200 and not progress_res.json().get("isFinished", False))
-            )
+class RateLimitedSession(requests.Session):
+    """Session that optionally spaces requests to protect the server."""
 
-            # Only add new, unfinished episodes that aren't already in the playlist
-            if is_unfinished and ep_id not in existing_episode_ids:
-                new_episodes.append((pubdate, podcast_title, ep_title, ep_id, item_id))
+    def __init__(self, requests_per_second: float = 0) -> None:
+        super().__init__()
+        self.minimum_interval = 1 / requests_per_second if requests_per_second else 0
+        self._last_request_started: float | None = None
 
-    except Exception as e:
-        log.error(f"Error while processing podcast '{podcast_title}': {e}")
+    def request(self, method: str, url: str, **kwargs: Any) -> Response:
+        if self.minimum_interval and self._last_request_started is not None:
+            remaining = self.minimum_interval - (time.monotonic() - self._last_request_started)
+            if remaining > 0:
+                time.sleep(remaining)
+        self._last_request_started = time.monotonic()
+        return super().request(method, url, **kwargs)
 
-# === Step 4: Sort and output ===
-# Sort episodes by publication date (oldest first, unknown dates treated as very old)
-new_episodes_sorted = sorted(
-    new_episodes,
-    key=lambda x: x[0] or parsedate_to_datetime("Wed, 01 Jan 1900 00:00:00 +0000")
-)
 
-log.info(f"\n📜 Found {len(new_episodes_sorted)} new episodes for playlist '{PLAYLIST_NAME}':\n")
-
-for pubdate, podcast_title, ep_title, ep_id, item_id in new_episodes_sorted:
-    date_str = pubdate.strftime("%Y-%m-%d %H:%M") if pubdate else "Unknown"
-    log.info(f"- {date_str} | {podcast_title} – {ep_title} (ID: {ep_id})")
-
-    # Add episode to playlist if auto_add is enabled
-    if auto_add:
-        payload = {
-            "libraryItemId": item_id,
-            "episodeId": ep_id
+def create_session(config: dict[str, Any]) -> Session:
+    session = RateLimitedSession(config["requests_per_second"])
+    retry = Retry(
+        total=config["retries"],
+        connect=config["retries"],
+        read=config["retries"],
+        status=config["retries"],
+        backoff_factor=config["backoff_factor"],
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset({"GET", "HEAD", "OPTIONS"}),
+        respect_retry_after_header=True,
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    session.headers.update(
+        {
+            "Authorization": f"Bearer {config['token']}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
         }
-        res = requests.post(
-            f"{BASE_URL}/api/playlists/{playlist_id}/item",
-            headers=HEADERS,
-            json=payload
+    )
+    return session
+
+
+def response_json(response: Response, context: str) -> dict[str, Any]:
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"{context}: API returned invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{context}: API returned an unexpected JSON shape")
+    return data
+
+
+def request_json(session: Session, method: str, url: str, timeout: float, context: str, **kwargs: Any) -> tuple[Response, dict[str, Any]]:
+    try:
+        response = session.request(method, url, timeout=timeout, **kwargs)
+        response.raise_for_status()
+    except RequestException as exc:
+        raise RuntimeError(f"{context}: request failed: {exc}") from exc
+    return response, response_json(response, context)
+
+
+def fetch_library_items(
+    session: Session,
+    url: str,
+    timeout: float,
+    page_size: int,
+) -> list[dict[str, Any]]:
+    """Fetch every zero-indexed page from a library items endpoint."""
+    collected: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    page = 0
+    while True:
+        _, data = request_json(
+            session,
+            "GET",
+            url,
+            timeout,
+            f"Fetching podcast items page {page}",
+            params={"limit": page_size, "page": page},
         )
-        if res.status_code == 200:
-            log.info(f"  ✅ Added to playlist")
+        results = data.get("results")
+        if not isinstance(results, list):
+            raise RuntimeError(f"Fetching podcast items page {page}: 'results' is not a list")
+        valid_results = [item for item in results if isinstance(item, dict)]
+        new_ids = {
+            item["id"]
+            for item in valid_results
+            if isinstance(item.get("id"), str) and item["id"] not in seen_ids
+        }
+        if page > 0 and results and not new_ids:
+            raise RuntimeError("Pagination returned a repeated page; aborting to avoid an infinite loop")
+        seen_ids.update(new_ids)
+        collected.extend(valid_results)
+
+        total = data.get("total")
+        if isinstance(total, int) and not isinstance(total, bool) and len(collected) >= total:
+            break
+        if len(results) < page_size:
+            break
+        page += 1
+    return collected
+
+
+def parse_pubdate(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = parsedate_to_datetime(value)
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def named_entry(entries: Any, name: str) -> dict[str, Any] | None:
+    if not isinstance(entries, list):
+        return None
+    wanted = name.casefold()
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"].casefold() == wanted:
+            return entry
+    return None
+
+
+def playlist_items(playlist: dict[str, Any]) -> list[dict[str, Any]]:
+    items = playlist.get("items", [])
+    if not isinstance(items, list):
+        log.warning("Playlist has malformed items; treating it as empty")
+        return []
+    return [item for item in items if isinstance(item, dict)]
+
+
+def run(
+    config: dict[str, Any],
+    remove_finished: bool,
+    dry_run: bool = False,
+    session: Session | None = None,
+) -> None:
+    base_url, timeout = config["base_url"], config["timeout"]
+    library_name, playlist_name = config.get("library_name", "Podcasts"), config.get("playlist_name", "Podcast")
+    auto_add = config.get("auto_add", False)
+    if not isinstance(library_name, str) or not library_name.strip():
+        raise ValueError("'library_name' must be a non-empty string")
+    if not isinstance(playlist_name, str) or not playlist_name.strip():
+        raise ValueError("'playlist_name' must be a non-empty string")
+    if not isinstance(auto_add, bool):
+        raise ValueError("'auto_add' must be true or false")
+
+    session = session or create_session(config)
+    if dry_run:
+        log.info("Dry-run enabled: no playlist changes will be sent")
+    _, libraries_data = request_json(session, "GET", f"{base_url}/api/libraries", timeout, "Fetching libraries")
+    library = named_entry(libraries_data.get("libraries"), library_name)
+    library_id = library.get("id") if library else None
+    if not isinstance(library_id, str) or not library_id:
+        raise RuntimeError(f"Library '{library_name}' not found or has no ID")
+    log.info("Using library '%s' with ID: %s", library_name, library_id)
+
+    podcasts = fetch_library_items(
+        session,
+        f"{base_url}/api/libraries/{library_id}/items",
+        timeout,
+        config["page_size"],
+    )
+    _, playlists_data = request_json(session, "GET", f"{base_url}/api/playlists", timeout, "Fetching playlists")
+    playlist = named_entry(playlists_data.get("playlists"), playlist_name)
+    playlist_exists = playlist is not None
+    if playlist is None:
+        if dry_run:
+            log.info("Would create playlist '%s'", playlist_name)
+            playlist = {"id": "dry-run", "name": playlist_name, "items": []}
         else:
-            log.warning(f"  ❌ Failed to add: {res.status_code} – {res.text}")
+            log.info("Playlist '%s' not found; creating it", playlist_name)
+            _, playlist = request_json(session, "POST", f"{base_url}/api/playlists", timeout, "Creating playlist", json={"libraryId": library_id, "name": playlist_name})
+    playlist_id = playlist.get("id")
+    if not isinstance(playlist_id, str) or not playlist_id:
+        raise RuntimeError("Playlist has no valid ID")
+    existing_episode_ids = {item.get("episodeId") for item in playlist_items(playlist) if isinstance(item.get("episodeId"), str)}
+    new_episodes: list[tuple[datetime | None, str, str, str, str]] = []
+    log.info("Analyzing %d podcast items", len(podcasts))
 
-# === Step 5: Remove finished episodes from playlist (if requested) ===
-if args.remove_finished:
-    log.info(f"\n🧹 Checking for finished episodes to remove from playlist '{PLAYLIST_NAME}':")
-    
-    # Get current playlist items to check their progress
-    res = requests.get(f"{BASE_URL}/api/playlists/{playlist_id}", headers=HEADERS)
-    res.raise_for_status()
-    current_playlist = res.json()
-    
-    episodes_to_remove = []
-    
-    # Check each episode in the playlist for completion status
-    for item in current_playlist.get("items", []):
-        episode_id = item["episodeId"]
-        library_item_id = item["libraryItemId"]
-        
-        # Check progress for this episode
-        progress_url = f"{BASE_URL}/api/me/progress/{library_item_id}/{episode_id}"
-        progress_res = requests.get(progress_url, headers=HEADERS)
-        
-        if progress_res.status_code == 200:
-            progress_data = progress_res.json()
-            is_finished = progress_data.get("isFinished", False)
-            
-            if is_finished:
-                # Get episode details for better logging
+    for podcast in podcasts:
+        if not isinstance(podcast, dict) or not isinstance(podcast.get("id"), str):
+            log.warning("Skipping malformed podcast entry")
+            continue
+        item_id = podcast["id"]
+        media, metadata = podcast.get("media"), None
+        if isinstance(media, dict) and isinstance(media.get("metadata"), dict):
+            metadata = media["metadata"]
+        podcast_title = metadata.get("title", "Untitled Podcast") if metadata else "Untitled Podcast"
+        try:
+            _, item_data = request_json(session, "GET", f"{base_url}/api/items/{item_id}?expanded=1&include=progress", timeout, f"Fetching podcast {item_id}")
+            item_media = item_data.get("media")
+            episodes = item_media.get("episodes", []) if isinstance(item_media, dict) else []
+            if not isinstance(episodes, list):
+                log.warning("Skipping podcast '%s': episodes is not a list", podcast_title)
+                continue
+            for episode in episodes:
+                if not isinstance(episode, dict) or not isinstance(episode.get("id"), str):
+                    log.warning("Skipping malformed episode in '%s'", podcast_title)
+                    continue
+                episode_id = episode["id"]
+                if episode_id in existing_episode_ids:
+                    continue
                 try:
-                    item_res = requests.get(f"{BASE_URL}/api/items/{library_item_id}?expanded=1", headers=HEADERS)
-                    item_res.raise_for_status()
-                    item_data = item_res.json()
-                    
-                    podcast_title = item_data["media"]["metadata"]["title"]
-                    episode = next((ep for ep in item_data["media"]["episodes"] if ep["id"] == episode_id), None)
-                    episode_title = episode["title"] if episode else "Unknown Episode"
-                    
-                    episodes_to_remove.append({
-                        "libraryItemId": library_item_id,
-                        "episodeId": episode_id,
-                        "podcast_title": podcast_title,
-                        "episode_title": episode_title
-                    })
-                    
-                except Exception as e:
-                    log.warning(f"Could not get details for episode {episode_id}: {e}")
-                    # Add episode with unknown details
-                    episodes_to_remove.append({
-                        "libraryItemId": library_item_id,
-                        "episodeId": episode_id,
-                        "podcast_title": "Unknown Podcast",
-                        "episode_title": "Unknown Episode"
-                    })
-    
-    # Remove finished episodes from the playlist
-    if episodes_to_remove:
-        log.info(f"Found {len(episodes_to_remove)} finished episodes to remove:")
-        
-        for episode in episodes_to_remove:
-            log.info(f"- {episode['podcast_title']} – {episode['episode_title']} (ID: {episode['episodeId']})")
-            
-            # Remove episode from playlist via API
-            remove_url = f"{BASE_URL}/api/playlists/{playlist_id}/item/{episode['libraryItemId']}/{episode['episodeId']}"
-            remove_res = requests.delete(remove_url, headers=HEADERS)
-            
-            if remove_res.status_code == 200:
-                log.info(f"  ✅ Removed from playlist")
-            else:
-                log.warning(f"  ❌ Failed to remove: {remove_res.status_code} – {remove_res.text}")
-    else:
-        log.info("No finished episodes found in playlist.")
+                    progress_response = session.get(f"{base_url}/api/me/progress/{item_id}/{episode_id}", timeout=timeout)
+                except RequestException as exc:
+                    log.warning("Skipping episode %s: progress request failed: %s", episode_id, exc)
+                    continue
+                if progress_response.status_code == 404:
+                    unfinished = True
+                elif progress_response.status_code == 200:
+                    progress_data = response_json(progress_response, f"Reading progress for {episode_id}")
+                    unfinished = not progress_data.get("isFinished", False)
+                else:
+                    log.warning("Skipping episode %s: progress request returned HTTP %s", episode_id, progress_response.status_code)
+                    continue
+                if unfinished:
+                    new_episodes.append((parse_pubdate(episode.get("pubDate")), str(podcast_title), str(episode.get("title", "Untitled")), episode_id, item_id))
+        except RuntimeError as exc:
+            log.error("Could not process podcast '%s': %s", podcast_title, exc)
 
-log.info(f"\n✨ Sync complete!")
+    new_episodes.sort(key=lambda episode: episode[0] or datetime.min.replace(tzinfo=timezone.utc))
+    log.info("Found %d new episodes for playlist '%s'", len(new_episodes), playlist_name)
+    for _, podcast_title, episode_title, episode_id, item_id in new_episodes:
+        log.info("- %s – %s (ID: %s)", podcast_title, episode_title, episode_id)
+        if not auto_add:
+            continue
+        if dry_run:
+            log.info("  Would add to playlist")
+            continue
+        try:
+            response = session.post(f"{base_url}/api/playlists/{playlist_id}/item", json={"libraryItemId": item_id, "episodeId": episode_id}, timeout=timeout)
+            response.raise_for_status()
+            existing_episode_ids.add(episode_id)
+            log.info("  Added to playlist")
+        except RequestException as exc:
+            log.warning("  Could not add episode %s: %s", episode_id, exc)
+    if remove_finished and playlist_exists:
+        remove_finished_episodes(session, base_url, playlist_id, timeout, dry_run)
+    elif remove_finished and dry_run:
+        log.info("No existing playlist to inspect for finished episodes")
+
+
+def remove_finished_episodes(
+    session: Session,
+    base_url: str,
+    playlist_id: str,
+    timeout: float,
+    dry_run: bool = False,
+) -> None:
+    _, playlist = request_json(session, "GET", f"{base_url}/api/playlists/{playlist_id}", timeout, "Fetching current playlist")
+    for item in playlist_items(playlist):
+        episode_id, item_id = item.get("episodeId"), item.get("libraryItemId")
+        if not isinstance(episode_id, str) or not isinstance(item_id, str):
+            log.warning("Skipping malformed playlist item")
+            continue
+        try:
+            progress = session.get(f"{base_url}/api/me/progress/{item_id}/{episode_id}", timeout=timeout)
+            if progress.status_code != 200:
+                continue
+            if not response_json(progress, f"Reading progress for {episode_id}").get("isFinished", False):
+                continue
+            if dry_run:
+                log.info("Would remove finished episode %s", episode_id)
+                continue
+            response = session.delete(f"{base_url}/api/playlists/{playlist_id}/item/{item_id}/{episode_id}", timeout=timeout)
+            response.raise_for_status()
+            log.info("Removed finished episode %s", episode_id)
+        except (RequestException, RuntimeError) as exc:
+            log.warning("Could not remove episode %s: %s", episode_id, exc)
+
+
+def main() -> int:
+    args = parse_args()
+    config_path = Path(args.config).expanduser()
+    try:
+        config = load_config(config_path)
+        setup_logging(config_path, config)
+        run(config, args.remove_finished, args.dry_run)
+        log.info("Sync complete")
+        return 0
+    except (ValueError, RuntimeError) as exc:
+        log.error("Sync failed: %s", exc)
+        return 1
+    except KeyboardInterrupt:
+        log.warning("Interrupted by user")
+        return 130
+    except Exception:
+        log.exception("Sync failed due to an unexpected error")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

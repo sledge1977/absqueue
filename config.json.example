@@ -3,5 +3,13 @@
   "token": "",
   "library_name": "Podcasts",
   "playlist_name": "Podcast",
-  "auto_add": true
+  "auto_add": true,
+  "timeout": 30,
+  "page_size": 100,
+  "retries": 3,
+  "backoff_factor": 0.5,
+  "requests_per_second": 0,
+  "log_file": "podcast_sync.log",
+  "log_max_bytes": 5242880,
+  "log_backup_count": 3
 }
