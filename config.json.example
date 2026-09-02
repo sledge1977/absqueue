@@ -1,5 +1,5 @@
 {
-  "base_url": "http://192.168.178.220:13378",
+  "base_url": "http://192.168.178.250:13378",
   "token": "",
   "library_name": "Podcasts",
   "playlist_name": "Podcast",

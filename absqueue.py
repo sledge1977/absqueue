@@ -108,7 +108,7 @@ class RateLimitedSession(requests.Session):
         self.minimum_interval = 1 / requests_per_second if requests_per_second else 0
         self._last_request_started: float | None = None
 
-    def request(self, method: str, url: str, **kwargs: Any) -> Response:
+    def request(self, method: str, url: str, **kwargs: Any) -> Response:  # type: ignore[override]
         if self.minimum_interval and self._last_request_started is not None:
             remaining = self.minimum_interval - (time.monotonic() - self._last_request_started)
             if remaining > 0:
@@ -185,15 +185,19 @@ def fetch_library_items(
         if not isinstance(results, list):
             raise RuntimeError(f"Fetching podcast items page {page}: 'results' is not a list")
         valid_results = [item for item in results if isinstance(item, dict)]
-        new_ids = {
-            item["id"]
-            for item in valid_results
-            if isinstance(item.get("id"), str) and item["id"] not in seen_ids
-        }
+        new_results: list[dict[str, Any]] = []
+        new_ids: set[str] = set()
+        for item in valid_results:
+            item_id = item.get("id")
+            if isinstance(item_id, str):
+                if item_id in seen_ids or item_id in new_ids:
+                    continue
+                new_ids.add(item_id)
+            new_results.append(item)
         if page > 0 and results and not new_ids:
             raise RuntimeError("Pagination returned a repeated page; aborting to avoid an infinite loop")
         seen_ids.update(new_ids)
-        collected.extend(valid_results)
+        collected.extend(new_results)
 
         total = data.get("total")
         if isinstance(total, int) and not isinstance(total, bool) and len(collected) >= total:
@@ -264,11 +268,20 @@ def run(
         timeout,
         config["page_size"],
     )
-    _, playlists_data = request_json(session, "GET", f"{base_url}/api/playlists", timeout, "Fetching playlists")
+    _, playlists_data = request_json(
+        session,
+        "GET",
+        f"{base_url}/api/libraries/{library_id}/playlists",
+        timeout,
+        f"Fetching playlists for library {library_id}",
+    )
     playlist = named_entry(playlists_data.get("playlists"), playlist_name)
     playlist_exists = playlist is not None
     if playlist is None:
-        if dry_run:
+        if not auto_add:
+            log.info("Playlist '%s' not found; auto-add is disabled, so it will not be created", playlist_name)
+            playlist = {"id": "not-created", "name": playlist_name, "items": []}
+        elif dry_run:
             log.info("Would create playlist '%s'", playlist_name)
             playlist = {"id": "dry-run", "name": playlist_name, "items": []}
         else:
@@ -279,6 +292,7 @@ def run(
         raise RuntimeError("Playlist has no valid ID")
     existing_episode_ids = {item.get("episodeId") for item in playlist_items(playlist) if isinstance(item.get("episodeId"), str)}
     new_episodes: list[tuple[datetime | None, str, str, str, str]] = []
+    error_count = 0
     log.info("Analyzing %d podcast items", len(podcasts))
 
     for podcast in podcasts:
@@ -306,21 +320,24 @@ def run(
                     continue
                 try:
                     progress_response = session.get(f"{base_url}/api/me/progress/{item_id}/{episode_id}", timeout=timeout)
-                except RequestException as exc:
+                    if progress_response.status_code == 404:
+                        unfinished = True
+                    elif progress_response.status_code == 200:
+                        progress_data = response_json(progress_response, f"Reading progress for {episode_id}")
+                        unfinished = not progress_data.get("isFinished", False)
+                    else:
+                        log.warning("Skipping episode %s: progress request returned HTTP %s", episode_id, progress_response.status_code)
+                        error_count += 1
+                        continue
+                except (RequestException, RuntimeError) as exc:
                     log.warning("Skipping episode %s: progress request failed: %s", episode_id, exc)
-                    continue
-                if progress_response.status_code == 404:
-                    unfinished = True
-                elif progress_response.status_code == 200:
-                    progress_data = response_json(progress_response, f"Reading progress for {episode_id}")
-                    unfinished = not progress_data.get("isFinished", False)
-                else:
-                    log.warning("Skipping episode %s: progress request returned HTTP %s", episode_id, progress_response.status_code)
+                    error_count += 1
                     continue
                 if unfinished:
                     new_episodes.append((parse_pubdate(episode.get("pubDate")), str(podcast_title), str(episode.get("title", "Untitled")), episode_id, item_id))
         except RuntimeError as exc:
             log.error("Could not process podcast '%s': %s", podcast_title, exc)
+            error_count += 1
 
     new_episodes.sort(key=lambda episode: episode[0] or datetime.min.replace(tzinfo=timezone.utc))
     log.info("Found %d new episodes for playlist '%s'", len(new_episodes), playlist_name)
@@ -338,10 +355,13 @@ def run(
             log.info("  Added to playlist")
         except RequestException as exc:
             log.warning("  Could not add episode %s: %s", episode_id, exc)
+            error_count += 1
     if remove_finished and playlist_exists:
-        remove_finished_episodes(session, base_url, playlist_id, timeout, dry_run)
-    elif remove_finished and dry_run:
+        error_count += remove_finished_episodes(session, base_url, playlist_id, timeout, dry_run)
+    elif remove_finished:
         log.info("No existing playlist to inspect for finished episodes")
+    if error_count:
+        raise RuntimeError(f"Sync completed with {error_count} error(s); see the log for details")
 
 
 def remove_finished_episodes(
@@ -350,7 +370,8 @@ def remove_finished_episodes(
     playlist_id: str,
     timeout: float,
     dry_run: bool = False,
-) -> None:
+) -> int:
+    error_count = 0
     _, playlist = request_json(session, "GET", f"{base_url}/api/playlists/{playlist_id}", timeout, "Fetching current playlist")
     for item in playlist_items(playlist):
         episode_id, item_id = item.get("episodeId"), item.get("libraryItemId")
@@ -359,7 +380,11 @@ def remove_finished_episodes(
             continue
         try:
             progress = session.get(f"{base_url}/api/me/progress/{item_id}/{episode_id}", timeout=timeout)
+            if progress.status_code == 404:
+                continue
             if progress.status_code != 200:
+                log.warning("Could not check episode %s: progress request returned HTTP %s", episode_id, progress.status_code)
+                error_count += 1
                 continue
             if not response_json(progress, f"Reading progress for {episode_id}").get("isFinished", False):
                 continue
@@ -371,6 +396,8 @@ def remove_finished_episodes(
             log.info("Removed finished episode %s", episode_id)
         except (RequestException, RuntimeError) as exc:
             log.warning("Could not remove episode %s: %s", episode_id, exc)
+            error_count += 1
+    return error_count
 
 
 def main() -> int:

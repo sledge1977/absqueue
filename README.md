@@ -13,10 +13,12 @@ A Python script for automatically syncing unfinished podcast episodes to a playl
 
 ## Installation
 
-1. Clone or download the repository
-2. Install dependencies:
+Python 3.10 or newer is required.
+
+1. Clone or download the repository.
+2. Install the script and its dependencies:
    ```bash
-   pip install requests
+   python -m pip install .
    ```
 
 ## Configuration
@@ -95,15 +97,16 @@ Dry-run mode performs all read requests and reports which playlist, additions, a
 
 The script creates a rotating log file (`podcast_sync.log`) in the same directory as the configuration file. All actions are logged both to the file and to the console. Log size and retained backups can be configured.
 
-Network requests use a finite timeout. Failed read requests are retried with exponential backoff for connection errors, HTTP 429, and temporary server errors. Mutating requests are not retried automatically to avoid duplicate additions. A failed request or malformed response is logged and returns a non-zero exit code for fatal setup/API errors; individual podcast and episode errors are skipped where possible so one bad item does not terminate the complete scan.
+Network requests use a finite timeout. Failed read requests are retried with exponential backoff for connection errors, HTTP 429, and temporary server errors. Mutating requests are not retried automatically to avoid duplicate additions. Individual podcast and episode errors are skipped so one bad item does not terminate the complete scan, but any partial failure produces a non-zero exit code after the scan finishes.
 
-Library items are fetched page by page using the AudioBookShelf `limit` and zero-indexed `page` parameters. Repeated pages are detected to prevent an infinite loop.
+Library items are fetched page by page using the AudioBookShelf `limit` and zero-indexed `page` parameters. Overlapping pages are deduplicated, and repeated pages are detected to prevent an infinite loop. Playlists are queried within the selected library so a same-named playlist in another library cannot be selected accidentally.
 
 ## API Compatibility
 
-Developed for AudioBookShelf API v2. The script uses the following endpoints:
+Developed for the current AudioBookShelf API v2. The script uses the following endpoints:
 - `/api/libraries` - List libraries
 - `/api/libraries/{id}/items` - Load podcast items
+- `/api/libraries/{id}/playlists` - Load playlists for the selected library
 - `/api/playlists` - Playlist management
 - `/api/me/progress/{itemId}/{episodeId}` - Progress tracking
 
@@ -112,7 +115,12 @@ Developed for AudioBookShelf API v2. The script uses the following endpoints:
 Run the test suite without a live AudioBookShelf server:
 
 ```bash
+python -m pip install -e '.[dev]'
 python -m unittest discover -s tests -v
+ruff check .
+mypy absqueue.py tests
+coverage run -m unittest discover -s tests
+coverage report
 ```
 
 This project was developed with assistance from AI tools, specifically GitHub Copilot, for code generation, documentation, and optimization. The core functionality, architecture decisions, and requirements were human-driven, while AI assistance was used for:
@@ -129,4 +137,4 @@ Contributions are welcome! Please feel free to submit issues, feature requests, 
 
 ## License
 
-This project is licensed under the MIT License.
+This project is licensed under the [MIT License](LICENSE).

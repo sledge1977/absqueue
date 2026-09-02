@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import unittest
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any, cast
 from unittest.mock import patch
 
 import requests
+from requests.adapters import HTTPAdapter
 
 import absqueue
 
@@ -73,6 +75,21 @@ class AbsQueueTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in items], ["pod-0", "pod-1"])
         self.assertEqual([call[2]["params"]["page"] for call in session.calls], [0, 1])
 
+    def test_fetch_library_items_deduplicates_overlapping_pages(self) -> None:
+        pages = {
+            0: [{"id": "pod-a"}, {"id": "pod-b"}],
+            1: [{"id": "pod-b"}, {"id": "pod-c"}],
+            2: [{"id": "pod-c"}, {"id": "pod-d"}],
+        }
+
+        def handler(method: str, url: str, **kwargs: Any) -> FakeResponse:
+            return FakeResponse(data={"results": pages[kwargs["params"]["page"]], "total": 4})
+
+        session = FakeSession(handler)
+        items = absqueue.fetch_library_items(session, "https://abs.example/items", 5, 2)  # type: ignore[arg-type]
+
+        self.assertEqual([item["id"] for item in items], ["pod-a", "pod-b", "pod-c", "pod-d"])
+
     def test_dry_run_never_mutates_playlist(self) -> None:
         def handler(method: str, url: str, **kwargs: Any) -> FakeResponse:
             self.assertEqual(method, "GET", f"unexpected mutation: {method} {url}")
@@ -82,7 +99,7 @@ class AbsQueueTests(unittest.TestCase):
                 page = kwargs["params"]["page"]
                 results = [{"id": "pod", "media": {"metadata": {"title": "Show"}}}] if page == 0 else []
                 return FakeResponse(data={"results": results, "total": 1})
-            if url.endswith("/api/playlists"):
+            if url.endswith("/api/libraries/lib/playlists"):
                 return FakeResponse(data={"playlists": [{"id": "pl", "name": "Queue", "items": []}]})
             if "/api/items/pod" in url:
                 return FakeResponse(data={"media": {"episodes": [{"id": "new", "title": "New"}]}})
@@ -104,7 +121,7 @@ class AbsQueueTests(unittest.TestCase):
                 return FakeResponse(data={"libraries": [{"id": "lib", "name": "Podcasts"}]})
             if url.endswith("/api/libraries/lib/items"):
                 return FakeResponse(data={"results": [{"id": "pod"}], "total": 1})
-            if url.endswith("/api/playlists"):
+            if url.endswith("/api/libraries/lib/playlists"):
                 return FakeResponse(data={"playlists": [{"id": "pl", "name": "Queue", "items": []}]})
             if "/api/items/pod" in url:
                 return FakeResponse(data={"media": {"episodes": [{"id": "new"}]}})
@@ -126,11 +143,46 @@ class AbsQueueTests(unittest.TestCase):
         self.assertIn("POST", methods)
         self.assertIn("DELETE", methods)
 
+    def test_auto_add_disabled_does_not_create_missing_playlist(self) -> None:
+        def handler(method: str, url: str, **kwargs: Any) -> FakeResponse:
+            self.assertEqual(method, "GET", f"unexpected mutation: {method} {url}")
+            if url.endswith("/api/libraries"):
+                return FakeResponse(data={"libraries": [{"id": "lib", "name": "Podcasts"}]})
+            if url.endswith("/api/libraries/lib/items"):
+                return FakeResponse(data={"results": [], "total": 0})
+            if url.endswith("/api/libraries/lib/playlists"):
+                return FakeResponse(data={"playlists": []})
+            raise AssertionError(f"unexpected request: {method} {url}")
+
+        session = FakeSession(handler)
+        absqueue.run(config(auto_add=False), remove_finished=False, session=session)  # type: ignore[arg-type]
+
+        self.assertFalse(any(method in {"POST", "DELETE"} for method, _, _ in session.calls))
+
+    def test_progress_failure_is_reported_after_scan(self) -> None:
+        def handler(method: str, url: str, **kwargs: Any) -> FakeResponse:
+            if url.endswith("/api/libraries"):
+                return FakeResponse(data={"libraries": [{"id": "lib", "name": "Podcasts"}]})
+            if url.endswith("/api/libraries/lib/items"):
+                return FakeResponse(data={"results": [{"id": "pod"}], "total": 1})
+            if url.endswith("/api/libraries/lib/playlists"):
+                return FakeResponse(data={"playlists": [{"id": "pl", "name": "Queue", "items": []}]})
+            if "/api/items/pod" in url:
+                return FakeResponse(data={"media": {"episodes": [{"id": "episode"}]}})
+            if url.endswith("/api/me/progress/pod/episode"):
+                return FakeResponse(status_code=500)
+            raise AssertionError(f"unexpected request: {method} {url}")
+
+        session = FakeSession(handler)
+        with self.assertRaisesRegex(RuntimeError, r"Sync completed with 1 error"):
+            absqueue.run(config(), remove_finished=False, session=session)  # type: ignore[arg-type]
+
     def test_retry_configuration_and_rate_limit(self) -> None:
         session = absqueue.create_session(config(retries=4, backoff_factor=0.25))
-        retry = session.get_adapter("https://").max_retries
+        retry = cast(HTTPAdapter, session.get_adapter("https://")).max_retries
         self.assertEqual(retry.total, 4)
         self.assertEqual(retry.backoff_factor, 0.25)
+        assert retry.allowed_methods is not None
         self.assertNotIn("POST", retry.allowed_methods)
 
         limited = absqueue.RateLimitedSession(2)
