@@ -13,10 +13,12 @@ A Python script for automatically syncing unfinished podcast episodes to a playl
 
 ## Installation
 
-1. Clone or download the repository
-2. Install dependencies:
+Python 3.10 or newer is required.
+
+1. Clone or download the repository.
+2. Install the script and its dependencies:
    ```bash
-   pip install requests
+   python -m pip install .
    ```
 
 ## Configuration
@@ -30,7 +32,15 @@ A Python script for automatically syncing unfinished podcast episodes to a playl
   "token": "your-api-token",
   "library_name": "Podcasts",
   "playlist_name": "Podcast Queue",
-  "auto_add": true
+  "auto_add": true,
+  "timeout": 30,
+  "page_size": 100,
+  "retries": 3,
+  "backoff_factor": 0.5,
+  "requests_per_second": 0,
+  "log_file": "podcast_sync.log",
+  "log_max_bytes": 5242880,
+  "log_backup_count": 3
 }
 ```
 
@@ -41,6 +51,14 @@ A Python script for automatically syncing unfinished podcast episodes to a playl
 - `library_name`: Name of the podcast library (default: "Podcasts")
 - `playlist_name`: Name of the playlist to manage (default: "Podcast")
 - `auto_add`: Automatic adding of new episodes (true/false)
+- `timeout`: Network timeout in seconds for each API request (default: `30`)
+- `page_size`: Number of library items requested per API page (default: `100`)
+- `retries`: Retry count for failed read requests (default: `3`)
+- `backoff_factor`: Exponential retry delay factor (default: `0.5`)
+- `requests_per_second`: Maximum request rate; `0` disables rate limiting (default: `0`)
+- `log_file`: Optional log path; relative paths are resolved relative to the config file
+- `log_max_bytes`: Maximum size of one log file before rotation (default: `5242880`)
+- `log_backup_count`: Number of rotated log files to retain (default: `3`)
 
 ## Usage
 
@@ -54,10 +72,18 @@ python absqueue.py --config config.json
 python absqueue.py --config config.json --remove-finished
 ```
 
+### Preview Without Changes
+```bash
+python absqueue.py --config config.json --remove-finished --dry-run
+```
+
+Dry-run mode performs all read requests and reports which playlist, additions, and removals would change, but sends no `POST` or `DELETE` requests.
+
 ### Available Options
 
 - `--config`: Path to JSON configuration file (required)
 - `--remove-finished`: Removes finished episodes from the playlist
+- `--dry-run`: Shows intended changes without modifying AudioBookShelf
 
 ## How It Works
 
@@ -69,17 +95,33 @@ python absqueue.py --config config.json --remove-finished
 
 ## Logging
 
-The script creates a log file (`podcast_sync.log`) in the same directory as the configuration file. All actions are logged both to the file and to the console.
+The script creates a rotating log file (`podcast_sync.log`) in the same directory as the configuration file. All actions are logged both to the file and to the console. Log size and retained backups can be configured.
+
+Network requests use a finite timeout. Failed read requests are retried with exponential backoff for connection errors, HTTP 429, and temporary server errors. Mutating requests are not retried automatically to avoid duplicate additions. Individual podcast and episode errors are skipped so one bad item does not terminate the complete scan, but any partial failure produces a non-zero exit code after the scan finishes.
+
+Library items are fetched page by page using the AudioBookShelf `limit` and zero-indexed `page` parameters. Overlapping pages are deduplicated, and repeated pages are detected to prevent an infinite loop. Playlists are queried within the selected library so a same-named playlist in another library cannot be selected accidentally.
 
 ## API Compatibility
 
-Developed for AudioBookShelf API v2. The script uses the following endpoints:
+Developed for the current AudioBookShelf API v2. The script uses the following endpoints:
 - `/api/libraries` - List libraries
 - `/api/libraries/{id}/items` - Load podcast items
+- `/api/libraries/{id}/playlists` - Load playlists for the selected library
 - `/api/playlists` - Playlist management
 - `/api/me/progress/{itemId}/{episodeId}` - Progress tracking
 
 ## Development
+
+Run the test suite without a live AudioBookShelf server:
+
+```bash
+python -m pip install -e '.[dev]'
+python -m unittest discover -s tests -v
+ruff check .
+mypy absqueue.py tests
+coverage run -m unittest discover -s tests
+coverage report
+```
 
 This project was developed with assistance from AI tools, specifically GitHub Copilot, for code generation, documentation, and optimization. The core functionality, architecture decisions, and requirements were human-driven, while AI assistance was used for:
 
@@ -95,4 +137,4 @@ Contributions are welcome! Please feel free to submit issues, feature requests, 
 
 ## License
 
-This project is licensed under the MIT License.
+This project is licensed under the [MIT License](LICENSE).

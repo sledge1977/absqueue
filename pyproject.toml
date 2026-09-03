@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "absqueue"
+version = "0.1.0"
+description = "Synchronize unfinished AudioBookShelf podcast episodes with a playlist"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "Jens Kleen" }]
+dependencies = [
+    "requests>=2.31,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "coverage>=7.6,<8",
+    "mypy>=1.11,<2",
+    "ruff>=0.6,<1",
+]
+
+[project.scripts]
+absqueue = "absqueue:main"
+
+[tool.setuptools]
+py-modules = ["absqueue"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 160
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]
+
+[tool.mypy]
+python_version = "3.10"
+check_untyped_defs = true
+warn_return_any = true
+warn_unused_configs = true
+
+[tool.coverage.run]
+branch = true
+source = ["absqueue"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
